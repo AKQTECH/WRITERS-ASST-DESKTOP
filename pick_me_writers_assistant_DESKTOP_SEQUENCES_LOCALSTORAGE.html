@@ -981,10 +981,7 @@ const DBX = (() => {
 DBX.load();
 
 // ─── VERSION ─────────────────────────────────────────────────────────────────
-// ⚠️  ALWAYS bump APP_VERSION on EVERY edit — format: YYYYMMDD + letter (a, b, c…)
-// ⚠️  MOBILE (index.html) and DESKTOP (pick_me_writers_assistant_DESKTOP_SEQUENCES_LOCALSTORAGE.html)
-//     MUST always be on the EXACT same version number. Update both files every time.
-const APP_VERSION = '5.22 AKQ PICK ME APP DESKTOP';
+const APP_VERSION = '5.25 TEST AKQ PICK ME APP DESKTOP';
 
 // ─── DEDUPE UTILITY ──────────────────────────────────────────────────────────
 // Scans an array for duplicate IDs and reassigns duplicates a new unique ID.
@@ -1041,14 +1038,64 @@ async function performDropboxPull() {
         if (local.lastModified && remote.lastModified <= local.lastModified) return false;
       } catch(e) {}
     }
-    // Remote is newer — write to localStorage and notify React
-    localStorage.setItem(PICKME_STATE_KEY, JSON.stringify(remote));
-    window.dispatchEvent(new CustomEvent('pickme_state_updated', { detail: remote }));
+    // ─── MERGE instead of overwrite ───
+    const merged = mergeStateWithRemote(remote, localRaw ? JSON.parse(localRaw) : null);
+    merged.lastModified = Date.now();
+    localStorage.setItem(PICKME_STATE_KEY, JSON.stringify(merged));
+    window.dispatchEvent(new CustomEvent('pickme_state_updated', { detail: merged }));
     return true;
   } catch(e) {
     console.warn('DBX pull failed:', e);
     return false;
   }
+}
+
+function mergeStateWithRemote(remote, local) {
+  if (!local) return remote;
+  const merged = { ...local };
+  merged.lastModified = Math.max(remote.lastModified || 0, local.lastModified || 0);
+  
+  // Merge scenes array — keep items by ID, use newer timestamps
+  if (remote.scenes && Array.isArray(remote.scenes)) {
+    const localMap = {};
+    if (local.scenes) local.scenes.forEach(s => { localMap[s.id] = s; });
+    
+    merged.scenes = remote.scenes.map(remoteScene => {
+      const localScene = localMap[remoteScene.id];
+      if (!localScene) return remoteScene;
+      const remoteTime = remoteScene.lastModified || 0;
+      const localTime = localScene.lastModified || 0;
+      return remoteTime > localTime ? remoteScene : localScene;
+    });
+    
+    Object.keys(localMap).forEach(id => {
+      if (!merged.scenes.find(s => s.id === id)) {
+        merged.scenes.push(localMap[id]);
+      }
+    });
+  }
+  
+  // Merge notes same way
+  if (remote.notes && Array.isArray(remote.notes)) {
+    const localMap = {};
+    if (local.notes) local.notes.forEach(n => { localMap[n.id] = n; });
+    
+    merged.notes = remote.notes.map(remoteNote => {
+      const localNote = localMap[remoteNote.id];
+      if (!localNote) return remoteNote;
+      const remoteTime = remoteNote.lastModified || 0;
+      const localTime = localNote.lastModified || 0;
+      return remoteTime > localTime ? remoteNote : localNote;
+    });
+    
+    Object.keys(localMap).forEach(id => {
+      if (!merged.notes.find(n => n.id === id)) {
+        merged.notes.push(localMap[id]);
+      }
+    });
+  }
+  
+  return merged;
 }
 
 // ─── DATA ────────────────────────────────────────────────────────────────────
@@ -2833,7 +2880,7 @@ function SettingsTab({ notionUrl, setNotionUrl, songs, scenes, notes, sequences,
     setDbxSyncing(true); setDbxMsg("Syncing...");
     window.dispatchEvent(new CustomEvent('dbxSyncStatus', { detail: 'syncing' }));
     try {
-      const state = { songs, scenes, notes, sequences, sceneNotes, categoryNames, lastModified: new Date().toISOString() };
+      const state = { songs, scenes, notes, sequences, sceneNotes, categoryNames, lastModified: Date.now() };
       localStorage.setItem(PICKME_STATE_KEY, JSON.stringify(state));
       await DBX.uploadSmart(JSON.stringify(state, null, 2));
       window.dispatchEvent(new CustomEvent('dbxSyncStatus', { detail: 'idle' }));
@@ -3607,49 +3654,30 @@ function App() {
       _isFirstRender.current = false;
       return;
     }
-   if (_skipPushRef.current) {
-  _skipPushRef.current = false;
+    
+    // If Dropbox pull just happened, skip this push to avoid race
+    if (_skipPushRef.current) {
+      _skipPushRef.current = false;
+      return;
+    }
 
-  localStorage.setItem("pick-me-sequences", JSON.stringify(sequences));
+    // ─── SINGLE CONSOLIDATED WRITE ───
+    const cleanSongs = dedupeById(songs);
+    const cleanScenes = dedupeById(scenes);
+    const cleanNotes = dedupeById(notes);
 
-  localStorage.setItem("pickMeData", JSON.stringify({
-    songs,
-    scenes,
-    notes,
-    sceneNotes,
-    sequences,
-    categoryNames,
-    exportedAt: new Date().toISOString()
-  }));
+    const state = {
+      songs: cleanSongs,
+      scenes: cleanScenes,
+      notes: cleanNotes,
+      sequences,
+      sceneNotes,
+      categoryNames,
+      lastModified: Date.now()
+    };
 
-  localStorage.setItem("pickMeSceneNotes", JSON.stringify(sceneNotes));
-
-  localStorage.setItem(
-    "draft-notes",
-    notes.map(n => `${n.scene ? n.scene + ": " : ""}${n.content}`).join("\n\n")
-  );
-
-  window.dispatchEvent(new Event("notesUpdated"));
-
-  return;
-}
-const cleanSongs = dedupeById(songs);
-const cleanScenes = dedupeById(scenes);
-const cleanNotes = dedupeById(notes);
-
-const lastModified = new Date().toISOString();
-
-const state = {
-  songs: cleanSongs,
-  scenes: cleanScenes,
-  notes: cleanNotes,
-  sequences,
-  sceneNotes,
-  categoryNames,
-  lastModified
-};
-
-localStorage.setItem(PICKME_STATE_KEY, JSON.stringify(state));    localStorage.setItem("pickMeSceneNotes", JSON.stringify(sceneNotes));
+    localStorage.setItem(PICKME_STATE_KEY, JSON.stringify(state));
+    localStorage.setItem("pickMeSceneNotes", JSON.stringify(sceneNotes));
     localStorage.setItem("draft-notes", notes.map(n => `${n.scene ? n.scene + ": " : ""}${n.content}`).join("\n\n"));
     window.dispatchEvent(new Event("notesUpdated"));
     scheduleDropboxPush();
@@ -3709,25 +3737,35 @@ React.useEffect(() => {
   // ── Auto-pull: on boot + every 10s + on tab visibility ──────────────────
   React.useEffect(() => {
     if (!dbxConnected) return;
+    
+    function isUserTyping() {
+      const active = document.activeElement;
+      return active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA');
+    }
+    
     // Boot pull
     (async () => {
+      if (isUserTyping()) return;
       window.dispatchEvent(new CustomEvent('dbxSyncStatus', { detail: 'syncing' }));
       await performDropboxPull();
       window.dispatchEvent(new CustomEvent('dbxSyncStatus', { detail: 'idle' }));
     })();
+    
     const iv = setInterval(async () => {
-      if (document.hidden) return;
+      if (document.hidden || isUserTyping()) return;
       window.dispatchEvent(new CustomEvent('dbxSyncStatus', { detail: 'syncing' }));
       await performDropboxPull();
       window.dispatchEvent(new CustomEvent('dbxSyncStatus', { detail: 'idle' }));
     }, 10000);
+    
     const onVis = async () => {
-      if (!document.hidden) {
+      if (!document.hidden && !isUserTyping()) {
         window.dispatchEvent(new CustomEvent('dbxSyncStatus', { detail: 'syncing' }));
         await performDropboxPull();
         window.dispatchEvent(new CustomEvent('dbxSyncStatus', { detail: 'idle' }));
       }
     };
+    
     document.addEventListener('visibilitychange', onVis);
     return () => { clearInterval(iv); document.removeEventListener('visibilitychange', onVis); };
   }, [dbxConnected]); // eslint-disable-line
